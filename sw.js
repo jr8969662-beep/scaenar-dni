@@ -2,7 +2,7 @@
    - La página, el manifiesto y los íconos se guardan al instalar.
    - El lector OCR (Tesseract: script, worker, motor wasm e idioma) se guarda
      la primera vez que se usa con internet, y después se sirve desde el teléfono. */
-const VERSION = 'v4';
+const VERSION = 'v5';
 const SHELL_CACHE = 'shell-' + VERSION;
 const CDN_CACHE = 'cdn-' + VERSION;
 

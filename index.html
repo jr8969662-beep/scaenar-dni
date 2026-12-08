@@ -108,6 +108,7 @@
   .icon-btn:active{background:var(--surface3);color:var(--text)}
   .icon-btn.del:active{color:var(--danger)}
   .p-row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .p-col{display:flex;flex-direction:column;gap:12px}
   .field{display:flex;flex-direction:column;gap:6px;min-width:0}
   .field label{font-size:.8125rem;font-weight:700;text-transform:uppercase;letter-spacing:.5px;color:var(--muted)}
   /* 16px en los campos: evita que el teléfono haga zoom al tocar */
@@ -115,6 +116,10 @@
   .field select{background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1l5 5 5-5' stroke='%239aabc6' stroke-width='2' fill='none' stroke-linecap='round'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 12px center;padding-right:34px}
   .field input:focus,.field select:focus{border-color:var(--accent-2);box-shadow:0 0 0 3px var(--accent-soft)}
   .field input::placeholder{color:var(--dim)}
+  .field.dudoso label{color:var(--warn)}
+  .field.dudoso label::after{content:" · revisar"}
+  .field.dudoso input,.field.dudoso select{border-color:var(--warn);background:rgba(245,158,11,.08)}
+  .modal img{width:100%;max-height:45vh;object-fit:contain;background:#000;border-radius:10px;border:1px solid var(--border)}
 
   .empty-state{text-align:center;color:var(--muted);font-size:1rem;padding:28px 12px;display:flex;flex-direction:column;align-items:center;gap:10px}
   .empty-state svg{width:44px;height:44px;color:var(--dim)}
@@ -325,7 +330,9 @@
 
 <div class="overlay" id="ocr-texto-overlay" onclick="if(event.target===this)cerrarTextoOCR()">
   <div class="modal">
-    <h3 id="ocr-texto-titulo">Texto leído de la captura</h3>
+    <h3 id="ocr-texto-titulo">Captura</h3>
+    <img id="ocr-imagen" alt="Captura original" class="hidden">
+    <p class="section-title">Texto leído</p>
     <pre id="ocr-texto-contenido"></pre>
     <button class="btn btn-outline" onclick="cerrarTextoOCR()">Cerrar</button>
   </div>
@@ -401,9 +408,6 @@ function esc(s) {
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
-function normalizar(s) {
-  return (s || '').toString().normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase();
-}
 function personaCompleta(p) {
   return !!(p.domicilio && p.domicilio.trim() && p.codigo_dic && p.codigo_dic.trim());
 }
@@ -430,6 +434,137 @@ document.getElementById('file-input').addEventListener('change', e => {
   e.target.value = '';
 });
 
+/* ── Mejora de imagen antes de leer ──
+   Agranda capturas chicas, pasa a gris, invierte el tema oscuro y estira el contraste.
+   modo 'gris' (primera pasada) o 'bn' (blanco y negro puro, segunda pasada). */
+function cargarImagen(file) {
+  return new Promise((ok, fail) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => { URL.revokeObjectURL(url); ok(img); };
+    img.onerror = e => { URL.revokeObjectURL(url); fail(e); };
+    img.src = url;
+  });
+}
+
+function prepararImagen(img, modo) {
+  const ANCHO_IDEAL = 2000, MAX_PIXELES = 9e6;
+  let esc = Math.min(3, Math.max(1, ANCHO_IDEAL / img.naturalWidth));
+  if (img.naturalWidth * img.naturalHeight * esc * esc > MAX_PIXELES) {
+    esc = Math.max(1, Math.sqrt(MAX_PIXELES / (img.naturalWidth * img.naturalHeight)));
+  }
+  const w = Math.round(img.naturalWidth * esc), h = Math.round(img.naturalHeight * esc);
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(img, 0, 0, w, h);
+  const d = ctx.getImageData(0, 0, w, h), px = d.data, n = w * h;
+
+  const gris = new Uint8ClampedArray(n);
+  let suma = 0;
+  for (let i = 0, p = 0; i < n; i++, p += 4) {
+    const g = 0.299 * px[p] + 0.587 * px[p + 1] + 0.114 * px[p + 2];
+    gris[i] = g; suma += g;
+  }
+  const invertir = suma / n < 128;               // tema oscuro → letras oscuras sobre fondo claro
+  const hist = new Uint32Array(256);
+  for (let i = 0; i < n; i++) { if (invertir) gris[i] = 255 - gris[i]; hist[gris[i]]++; }
+
+  // contraste: percentil 1 % → negro, 99 % → blanco
+  const pct = q => { let acc = 0, lim = n * q; for (let v = 0; v < 256; v++) { acc += hist[v]; if (acc >= lim) return v; } return 255; };
+  const lo = pct(0.01), hi = pct(0.99), rango = Math.max(1, hi - lo);
+  const lut = new Uint8ClampedArray(256);
+  // modo 'oscuro': además oscurece los grises (etiquetas finas o capturas borrosas)
+  const gamma = modo === 'oscuro' ? 1.8 : 1;
+  for (let v = 0; v < 256; v++) {
+    const x = Math.min(1, Math.max(0, (v - lo) / rango));
+    lut[v] = 255 * Math.pow(x, gamma);
+  }
+
+  let umbral = 128;
+  if (modo === 'bn') {                           // umbral de Otsu sobre la imagen ya estirada
+    const h2 = new Uint32Array(256);
+    for (let i = 0; i < n; i++) h2[lut[gris[i]]]++;
+    let sumT = 0; for (let t = 0; t < 256; t++) sumT += t * h2[t];
+    let wB = 0, sB = 0, mejor = 0;
+    for (let t = 0; t < 256; t++) {
+      wB += h2[t]; if (!wB) continue;
+      const wF = n - wB; if (!wF) break;
+      sB += t * h2[t];
+      const mB = sB / wB, mF = (sumT - sB) / wF, v = wB * wF * (mB - mF) * (mB - mF);
+      if (v > mejor) { mejor = v; umbral = t; }
+    }
+  }
+  for (let i = 0, p = 0; i < n; i++, p += 4) {
+    let v = lut[gris[i]];
+    if (modo === 'bn') v = v > umbral ? 255 : 0;
+    px[p] = px[p + 1] = px[p + 2] = v; px[p + 3] = 255;
+  }
+  ctx.putImageData(d, 0, 0);
+  return c;
+}
+
+/* Confianza (0-100) de cada campo, según la seguridad del OCR en las palabras que lo forman */
+function palabrasOCR(data) {
+  if (data.words && data.words.length) return data.words;
+  const out = [];
+  (data.blocks || []).forEach(b => (b.paragraphs || []).forEach(p => (p.lines || []).forEach(l => (l.words || []).forEach(w => out.push(w)))));
+  return out;
+}
+function confianzaCampos(datos, words) {
+  const lista = words.map(w => ({ t: normalizar(w.text).replace(/[^A-Z0-9]/g, ''), c: w.confidence })).filter(w => w.t);
+  const conf = {};
+  for (const k of ['apellido', 'nombre', 'dni', 'domicilio', 'codigo_dic']) {
+    const v = datos[k];
+    if (!v) { conf[k] = 0; continue; }
+    const toks = k === 'dni' ? [v] : normalizar(v).split(/\s+/).map(t => t.replace(/[^A-Z0-9]/g, '')).filter(t => t.length >= 2);
+    let min = 100, encontrados = 0;
+    for (const t of toks) {
+      let mejor = null;
+      for (const w of lista) {
+        const wt = k === 'dni' ? w.t.replace(/\D/g, '') : w.t;
+        if (wt === t || (t.length >= 4 && (wt.includes(t) || t.includes(wt)) && wt.length >= 3)) {
+          if (mejor === null || w.c > mejor) mejor = w.c;
+        }
+      }
+      if (mejor !== null) { encontrados++; min = Math.min(min, mejor); }
+    }
+    conf[k] = encontrados ? Math.round(min) : 50;
+  }
+  return conf;
+}
+
+const CONF_MINIMA = 80;
+async function leerCaptura(file) {
+  const img = await cargarImagen(file);
+  const pasada = async (modo, psm) => {
+    await tesseractWorker.setParameters({
+      tessedit_pageseg_mode: psm,
+      preserve_interword_spaces: '1',
+      user_defined_dpi: '300'
+    });
+    const { data } = await tesseractWorker.recognize(prepararImagen(img, modo), {}, { text: true, blocks: true });
+    const r = parsearCaptura(data.text);
+    r._conf = confianzaCampos(r, palabrasOCR(data));
+    r._dudosos = Object.keys(r._conf).filter(k => r[k] && r._conf[k] < CONF_MINIMA);
+    return r;
+  };
+  const faltan = x => ['apellido', 'nombre', 'dni', 'domicilio', 'codigo_dic'].some(k => !x[k]);
+  // 1ª pasada: gris con contraste. 2ª: grises oscurecidos. 3ª: blanco y negro puro.
+  let r = await pasada('gris', '4');
+  if (faltan(r) || r._dudosos.length) {
+    try { r = combinarLecturas(r, await pasada('oscuro', '4')); } catch (e) {}
+  }
+  if (!r.apellido || !r.nombre || !r.dni || !r.codigo_dic) {
+    try { r = combinarLecturas(r, await pasada('bn', '3')); } catch (e) {}
+  }
+  // corregido por el lector (ej. una O que era 0 en el DNI): también a revisar
+  r._dudosos = Array.from(new Set([...(r._dudosos || []), ...(r._corregidos || [])]));
+  return r;
+}
+
 async function procesarArchivos(files) {
   if (procesando) return;
   procesando = true;
@@ -448,7 +583,7 @@ async function procesarArchivos(files) {
       await crearLector(p => { fill.style.width = (5 + Math.round(p * 20)) + '%'; });
     }
 
-    let ok = 0, dup = 0, err = 0;
+    let ok = 0, dup = 0, err = 0, revisar = 0;
 
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
@@ -457,8 +592,7 @@ async function procesarArchivos(files) {
       fill.style.width = Math.round(((i + 0.1) / files.length) * 100) + '%';
 
       try {
-        const { data: { text } } = await tesseractWorker.recognize(file);
-        const datos = parsearCaptura(text);
+        const datos = await leerCaptura(file);
 
         if (!datos.apellido && !datos.nombre && !datos.dni) { err++; continue; }
         if (datos.dni && personas.some(p => p.dni === datos.dni)) { dup++; continue; }
@@ -470,10 +604,12 @@ async function procesarArchivos(files) {
           dni:         datos.dni || '',
           domicilio:   datos.domicilio || '',
           codigo_dic:  datos.codigo_dic || '',
+          revisar:     datos._dudosos || [],
           _raw:        datos._raw || '',
           fuente:      'Captura',
           ts:          new Date().toISOString()
         });
+        if ((datos._dudosos || []).length) revisar++;
         archivosOriginales[idx] = file;
         estadosEnvio[idx] = 'pendiente';
         ok++;
@@ -488,6 +624,7 @@ async function procesarArchivos(files) {
 
     let msg = [];
     if (ok)  msg.push(`${ok} agregada${ok !== 1 ? 's' : ''}`);
+    if (revisar) msg.push(`${revisar} para revisar`);
     if (dup) msg.push(`${dup} repetida${dup !== 1 ? 's' : ''}`);
     if (err) msg.push(`${err} sin datos`);
     toast(msg.join(' · ') || 'Sin novedades');
@@ -502,129 +639,344 @@ async function procesarArchivos(files) {
   }
 }
 
+
+/* ===PARSER-INICIO=== */
+/* Funciones puras de lectura: no tocan la página, así se pueden probar aparte. */
+function normalizar(s) {
+  return (s || '').toString().normalize('NFD').replace(/[̀-ͯ]/g, '').toUpperCase();
+}
+
+function levenshtein(a, b) {
+  if (a === b) return 0;
+  const m = a.length, n = b.length;
+  if (!m) return n; if (!n) return m;
+  let prev = Array.from({ length: n + 1 }, (_, j) => j);
+  for (let i = 1; i <= m; i++) {
+    const cur = [i];
+    for (let j = 1; j <= n; j++) {
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+    prev = cur;
+  }
+  return prev[n];
+}
+
+/* Confusiones típicas del OCR */
+const OCR_A_NUMERO = { O:'0', o:'0', Q:'0', D:'0', U:'0', I:'1', l:'1', i:'1', L:'1', '|':'1', '!':'1', ']':'1', '[':'1',
+  S:'5', s:'5', B:'8', Z:'2', z:'2', G:'6', b:'6', T:'7', g:'9', q:'9', A:'4' };
+const OCR_A_LETRA  = { '0':'O', '1':'I', '5':'S', '8':'B', '4':'A', '6':'G', '2':'Z', '7':'T', '3':'E', '9':'G',
+  '|':'I', '!':'I', '$':'S', '@':'A', '€':'E', '¡':'I', ']':'I', '[':'I' };
+
+/* Compara una palabra leída con una etiqueta tolerando errores del OCR (Docurnento, Apeliido, Dornicilio…) */
+function pareceEtiqueta(palabra, etiqueta) {
+  const p = normalizar(palabra).replace(/RN/g, 'M').replace(/VV/g, 'W').replace(/[^A-Z]/g, '');
+  const e = normalizar(etiqueta).replace(/[^A-Z]/g, '');
+  if (!p || !e) return false;
+  if (p === e || p === e + 'S' || p + 'S' === e) return true;
+  if (e.length < 5) return false;
+  const tol = e.length >= 8 ? 2 : 1;
+  return Math.abs(p.length - e.length) <= tol && levenshtein(p, e) <= tol;
+}
+
+/* Busca una etiqueta de una sola palabra dentro de la línea. Devuelve dónde termina, o -1 */
+function buscarEtiqueta(linea, etiquetas) {
+  const re = /[^\s:;\-\/]+/g;
+  let m, n = 0;
+  while ((m = re.exec(linea)) && n < 4) {        // las etiquetas van al principio de la línea
+    n++;
+    for (const e of etiquetas) if (pareceEtiqueta(m[0], e)) return m.index + m[0].length;
+  }
+  return -1;
+}
+
+function limpiarDNI(s) {
+  if (!s) return { valor: '', corregido: false };
+  let t = String(s).replace(/[\s.,·'`´\-_]/g, '');
+  const digitos = (t.match(/\d/g) || []).length;
+  if (digitos < 5 || digitos < t.length * 0.6) return { valor: '', corregido: false };
+  let corregido = false;
+  t = t.split('').map(c => {
+    if (/\d/.test(c)) return c;
+    const r = OCR_A_NUMERO[c];
+    if (r) corregido = true;
+    return r || '';
+  }).join('');
+  return /^\d{7,8}$/.test(t) ? { valor: t, corregido } : { valor: '', corregido: false };
+}
+
+/* Apellido / nombre: solo letras, mayúsculas, sin números colados */
+function limpiarNombre(s) {
+  if (!s) return { valor: '', corregido: false };
+  let v = String(s).trim();
+  let corregido = false;
+  // basura de íconos al principio ("ae, ", "© ", "» ")
+  const m = v.match(/^([A-Za-zÁÉÍÓÚÑáéíóúñ]{1,6})[,\.]\s+(.+)$/);
+  if (m && /^[A-ZÁÉÍÓÚÑ]/.test(m[2])) v = m[2];
+  v = v.replace(/^([a-záéíóúñ]{1,4}[,\.]?\s+)+(?=[A-ZÁÉÍÓÚÑ])/, '');
+  v = v.replace(/^[^\wÁÉÍÓÚÑáéíóúñ]+/, '');
+  // Ñ mal leída: N~ / ~N / Ñ separada
+  v = v.replace(/N\s?[~˜]|[~˜]\s?N/g, 'Ñ').replace(/n\s?[~˜]/g, 'ñ');
+  // letras con tilde descompuestas (´A, A´)
+  v = v.normalize('NFC');
+  // dentro de una palabra con letras, los números son letras mal leídas
+  v = v.replace(/[A-Za-zÁÉÍÓÚÑáéíóúñ0-9|!$@€\[\]¡]+/g, w => {
+    if (!/[A-Za-zÁÉÍÓÚÑáéíóúñ]/.test(w)) return w;
+    return w.replace(/[0-9|!$@€\[\]¡]/g, c => { corregido = true; return OCR_A_LETRA[c] || ''; });
+  });
+  v = v.toLocaleUpperCase('es-AR');
+  v = v.replace(/[^A-ZÁÉÍÓÚÑÜ'\s\-]/g, ' ');       // fuera símbolos sueltos
+  v = v.replace(/\s+/g, ' ').trim();
+  v = v.replace(/(^|\s)[-']+|[-']+(?=\s|$)/g, ' ').replace(/\s+/g, ' ').trim();
+  // letras duplicadas por el OCR: NÑ / ÑN → Ñ, "IIRENE" → "IRENE"
+  const antes = v;
+  v = v.replace(/NÑ|ÑN/g, 'Ñ').replace(/\bII(?=[A-ZÁÉÍÓÚÑ]{2})/g, 'I');
+  if (v !== antes) corregido = true;
+  return { valor: v, corregido };
+}
+
+function limpiarDomicilio(s) {
+  if (!s) return '';
+  let v = String(s).normalize('NFC').replace(/\s+/g, ' ').trim();
+  // N° y B° mal leídos (N*, N?, N”, Nº, No 123, B*, B”, Bo Castañares…)
+  v = v.replace(/\b([NB])\s?[°º*"”“'’`´?^¢~]{1,3}\s*/g, '$1° ');
+  v = v.replace(/\bN[oO0]\.?\s+(?=\d)/g, 'N° ');
+  v = v.replace(/\bNro\.?\s*(?=\d)/gi, 'N° ');
+  v = v.replace(/\bB[oO]\.?\s+(?=[A-ZÁÉÍÓÚÑ])/g, 'B° ');
+  // números romanos: ll / Il / lI → II, lll → III, lV → IV
+  v = v.replace(/(^|[\s,])([IlL|1]{2,3}|[IlL|]V|V[IlL|]{1,3})(?=$|[\s,.])/g, (m0, pre, r) => {
+    if (/^1+$/.test(r)) return m0;               // "11" es número
+    return pre + r.replace(/[lL|1]/g, 'I');
+  });
+  // números con letras coladas: l458 → 1458, 5l5O → 5150
+  v = v.replace(/\b[0-9OolIS|]{2,6}\b/g, w => {
+    const d = (w.match(/\d/g) || []).length;
+    if (d < 2 || d === w.length) return w;
+    return w.replace(/[OolIS|]/g, c => OCR_A_NUMERO[c] || c);
+  });
+  v = v.replace(/\s*,\s*/g, ', ').replace(/\s+\./g, '.').replace(/,\s*,/g, ',');
+  v = v.replace(/[\s,\.\-—;:|]+$/, '').replace(/^[\s,\.\-—;:|]+/, '');
+  return v.replace(/\s+/g, ' ').trim();
+}
+
+const CODIGOS = ['AZUL', 'NEGRO', 'BLANCO', 'ROJO'];
+/* Renglón corto que termina en un color: es el renglón del código aunque la etiqueta salga ilegible */
+function esLineaCodigo(l) {
+  const t = normalizar(l).split(/[^A-Z0-9]+/).filter(Boolean);
+  return t.length > 0 && t.length <= 3 && CODIGOS.includes(t[t.length - 1].replace(/0/g, 'O'));
+}
+/* Parece una dirección: tiene letras, números y alguna palabra típica de domicilio */
+const RE_DIRECCION = /(^|[^A-Z])(AV|AVDA|AVENIDA|CALLE|PJE|PASAJE|BARRIO|MZA|MZNA|MANZANA|LOTE|CASA|DPTO|DEPTO|PISO|RUTA|KM|SALTA|[BN][°º*"”?])(?=[^A-Z]|$)/;
+function pareceDireccion(l) {
+  return RE_DIRECCION.test(normalizar(l)) && /\d/.test(l) && /[A-Za-zÁÉÍÓÚÑáéíóúñ]{3,}/.test(l) &&
+         !/\d{1,2}\/\d{1,2}\/\d{2,4}/.test(l);
+}
+/* Renglón que ya no es parte del domicilio (etiqueta "Código" deformada, color, otra etiqueta) */
+function cortaDomicilio(l, siguiente) {
+  if (esLineaCodigo(l)) return true;
+  const toks = l.trim().split(/\s+/);
+  if (toks.length <= 2 && !/\d/.test(l)) {
+    const letras = normalizar(l).replace(/[^A-Z]/g, '');
+    // basura: símbolos raros o mayúsculas/minúsculas mezcladas dentro de la palabra ("LOodIido", "[ óÓdido")
+    const basura = /[^A-Za-zÁÉÍÓÚÑÜáéíóúñü\s,.]/.test(l) || /[a-záéíóúñ][A-ZÁÉÍÓÚÑ]/.test(l);
+    if (basura && siguiente && esLineaCodigo(siguiente)) return true;
+    if (letras.length >= 3 && levenshtein(letras.slice(0, 8), 'CODIGO') <= 3) return true;
+  }
+  return false;
+}
+function buscarCodigo(texto) {
+  const up = normalizar(texto);
+  const m = up.match(/C[O0]D[I1L|]G[O0]\s*[:\-]?\s*(AZUL|NEGRO|BLANCO|ROJO)\b/);
+  if (m) return m[1];
+  // tolerante: palabra parecida a un color cerca de "código"
+  const lineas = up.split('\n');
+  for (let i = 0; i < lineas.length; i++) {
+    if (buscarEtiqueta(lineas[i], ['CODIGO']) < 0) continue;
+    const zona = (lineas[i] + ' ' + (lineas[i + 1] || '') + ' ' + (lineas[i + 2] || '')).split(/[^A-Z0-9|]+/);
+    for (const w of zona) {
+      const t = w.replace(/0/g, 'O').replace(/[1|]/g, 'L');
+      for (const c of CODIGOS) if (t === c || (t.length >= 3 && levenshtein(t, c) <= (c.length >= 5 ? 2 : 1))) return c;
+    }
+  }
+  for (const l of lineas) if (esLineaCodigo(l)) {
+    const t = normalizar(l).split(/[^A-Z0-9]+/).filter(Boolean);
+    return t[t.length - 1].replace(/0/g, 'O');
+  }
+  return '';
+}
+
 function parsearCaptura(texto) {
-  const out = { apellido:'', nombre:'', dni:'', domicilio:'', codigo_dic:'', _raw: texto || '' };
+  const out = { apellido:'', nombre:'', dni:'', domicilio:'', codigo_dic:'', _raw: texto || '', _corregidos: [] };
   if (!texto) return out;
 
-  const txt = texto.replace(/\r/g, '').replace(/[ \t\u00A0]+/g, ' ').trim();
+  const txt = texto.replace(/\r/g, '').replace(/[ \t ]+/g, ' ').trim();
   const lineas = txt.split('\n').map(l => l.trim()).filter(Boolean);
 
-  const ETIQUETAS = ['APELLIDO','NOMBRE','NOMBRES','DOCUMENTO','DNI','DOMICILIO','CODIGO','CÓDIGO',
-    'FECHA DE NAC','NACIMIENTO','EDAD','SEXO','NACIONALIDAD','LUGAR','PRONTUARIO',
-    'GOBIERNO','MINISTERIO','POLICIA','POLICÍA','SIPS','SISTEMA','NUEVA BUSQUEDA','APP POLICIAL'];
+  const ETIQ_1 = ['APELLIDO','APELLIDOS','NOMBRE','NOMBRES','DOCUMENTO','DNI','DOMICILIO','CODIGO',
+    'NACIMIENTO','EDAD','SEXO','NACIONALIDAD','LUGAR','PRONTUARIO','SIPS','ESTADO','PROFESION','CUIL','TELEFONO'];
+  const ETIQ_FRASE = ['FECHA DE NAC','GOBIERNO','MINISTERIO','POLICIA','SISTEMA','NUEVA BUSQUEDA','APP POLICIAL'];
 
   const esEtiquetaSola = linea => {
-    const l = normalizar(linea).replace(/[:\s\.]+$/,'').trim();
+    const l = normalizar(linea).replace(/[:\s\.]+$/, '').trim();
     if (!l || l.length > 30) return false;
-    return ETIQUETAS.some(e => { const n = normalizar(e); return l === n || l === n + ':' || l === n + '/S'; });
+    if (ETIQ_FRASE.some(e => l === e)) return true;
+    return l.split(/\s+/).length <= 2 && buscarEtiqueta(l, ETIQ_1) >= 0 && l.replace(/[^A-Z]/g, '').length <= 14;
   };
   const contieneEtiqueta = linea => {
     const l = normalizar(linea);
-    return ETIQUETAS.some(e => {
-      const n = normalizar(e);
-      try { return new RegExp('\\b' + n.replace(/[.*+?^${}()|[\]\\]/g,'\\$&') + '\\b').test(l); }
-      catch { return false; }
-    });
+    return ETIQ_FRASE.some(e => l.includes(e)) || buscarEtiqueta(l, ETIQ_1) >= 0;
   };
-
-  function limpiarNombreOCR(s) {
-    if (!s) return '';
-    let v = s.trim();
-    const m = v.match(/^([A-Za-zÁÉÍÓÚÑáéíóúñ]{1,6})[,\.]\s+(.+)$/);
-    if (m && /^[A-ZÁÉÍÓÚÑ]/.test(m[2])) v = m[2];
-    v = v.replace(/^([a-záéíóúñ]{1,4}[,\.]?\s+)+/, '');
-    v = v.replace(/^[^\wÁÉÍÓÚÑáéíóúñ]+/, '');
-    v = v.replace(/[\s,\.\-—;:]+$/, '');
-    v = v.replace(/\s+/g, ' ').trim();
-    return v;
-  }
 
   function valorDeEtiqueta(etiquetas) {
     for (let i = 0; i < lineas.length; i++) {
-      const lineaUp = normalizar(lineas[i]);
-      for (const e of etiquetas) {
-        const n = normalizar(e);
-        let regex;
-        try { regex = new RegExp('\\b' + n.replace(/[.*+?^${}()|[\]\\]/g,'\\$&') + '\\b'); }
-        catch { continue; }
-        const m = lineaUp.match(regex);
-        if (m) {
-          const after = lineas[i].substring(m.index + m[0].length).replace(/^[\s:\-\/]+/,'').trim();
-          if (after && after.length > 1 && !esEtiquetaSola(after)) return after;
-          for (let j = i + 1; j < Math.min(lineas.length, i + 4); j++) {
-            const lj = lineas[j].trim();
-            if (esEtiquetaSola(lj)) break;
-            if (lj.length > 1 && !contieneEtiqueta(lj)) return lj;
-          }
-        }
+      const fin = buscarEtiqueta(lineas[i], etiquetas);
+      if (fin < 0) continue;
+      const after = lineas[i].substring(fin).replace(/^[\s:;\-\/\.]+/, '').trim();
+      if (after && after.length > 1 && !esEtiquetaSola(after)) return { valor: after, linea: i };
+      for (let j = i + 1; j < Math.min(lineas.length, i + 4); j++) {
+        const lj = lineas[j].trim();
+        if (esEtiquetaSola(lj)) break;
+        if (lj.length > 1 && !contieneEtiqueta(lj)) return { valor: lj, linea: j };
       }
     }
-    return '';
+    return { valor: '', linea: -1 };
   }
 
+  const corte = /\s+(DOCUMENTO|DNI|NOMBRES?|APELLIDOS?|DOMICILIO|SEXO|FECHA|EDAD|CODIGO|CÓDIGO)\b.*$/i;
+
   // DNI
-  let dni = valorDeEtiqueta(['Documento','DNI']);
-  if (dni) { const d = dni.replace(/\./g,'').replace(/\D/g,''); if (/^\d{6,8}$/.test(d)) out.dni = d; }
+  const vDni = valorDeEtiqueta(['DOCUMENTO', 'DNI', 'D.N.I']);
+  if (vDni.valor) {
+    const tok = vDni.valor.match(/[0-9OoQDIlSBZG|.\s]{7,14}/);
+    const r = limpiarDNI(tok ? tok[0] : vDni.valor);
+    if (r.valor) { out.dni = r.valor; if (r.corregido) out._corregidos.push('dni'); }
+  }
   if (!out.dni) {
     for (const l of lineas) {
-      const m = l.match(/(?<!\d)(\d{7,8})(?!\d)/);
+      const m = l.replace(/(\d)\.(\d{3})\.(\d{3})/g, '$1$2$3').match(/(?<!\d)(\d{7,8})(?!\d)/);
       if (m && !/^(19|20)\d{6}$/.test(m[1])) { out.dni = m[1]; break; }
     }
   }
 
-  // Apellido
-  out.apellido = limpiarNombreOCR(valorDeEtiqueta(['Apellido','Apellidos']));
-  if (!out.apellido || out.apellido.length < 2) {
-    const idx = lineas.findIndex(l => /\bapellido\b/i.test(l));
-    if (idx >= 0) for (let j = idx+1; j < Math.min(lineas.length, idx+4); j++) {
-      const c = limpiarNombreOCR(lineas[j]);
-      if (c.length >= 2 && !contieneEtiqueta(c) && /^[A-ZÁÉÍÓÚÑ]/.test(c)) { out.apellido = c; break; }
+  // Apellido y nombre
+  function leerNombre(etiquetas, campo) {
+    let v = valorDeEtiqueta(etiquetas).valor;
+    let r = limpiarNombre(v.replace(corte, ''));
+    if (!r.valor || r.valor.length < 2) {
+      const idx = lineas.findIndex(l => buscarEtiqueta(l, etiquetas) >= 0);
+      if (idx >= 0) for (let j = idx + 1; j < Math.min(lineas.length, idx + 4); j++) {
+        if (esEtiquetaSola(lineas[j]) || contieneEtiqueta(lineas[j])) break;
+        const c = limpiarNombre(lineas[j]);
+        if (c.valor.length >= 2) { r = c; break; }
+      }
+    }
+    // valor partido en dos renglones (apellidos largos)
+    out[campo] = r.valor;
+    if (r.corregido) out._corregidos.push(campo);
+  }
+  // "APELLIDO Y NOMBRE: PEREZ, JUAN" en un solo campo
+  let combinado = false;
+  for (let i = 0; i < lineas.length && !combinado; i++) {
+    const m = normalizar(lineas[i]).match(/^\W*APELLIDOS?\s+Y\s+NOMBRES?\s*[:\-]?\s*/);
+    if (!m) continue;
+    let raw = lineas[i].substring(m[0].length).trim();
+    if (!raw && lineas[i + 1] && !contieneEtiqueta(lineas[i + 1])) raw = lineas[i + 1];
+    const partes = raw.split(',');
+    if (partes.length >= 2) {
+      const ap = limpiarNombre(partes[0]), no = limpiarNombre(partes.slice(1).join(' '));
+      out.apellido = ap.valor; out.nombre = no.valor;
+      if (ap.corregido) out._corregidos.push('apellido');
+      if (no.corregido) out._corregidos.push('nombre');
+      combinado = !!(out.apellido && out.nombre);
+    }
+  }
+  if (!combinado) {
+    leerNombre(['APELLIDO', 'APELLIDOS'], 'apellido');
+    leerNombre(['NOMBRE', 'NOMBRES'], 'nombre');
+  }
+  // etiqueta "Apellido" ilegible: el apellido es el renglón en mayúsculas justo antes de "Nombre"
+  if (!out.apellido) {
+    const iNom = lineas.findIndex(l => buscarEtiqueta(l, ['NOMBRE', 'NOMBRES']) >= 0);
+    for (let j = iNom - 1; j >= Math.max(0, iNom - 2); j--) {
+      let cand = lineas[j];
+      if (cand.includes(':')) cand = cand.slice(cand.lastIndexOf(':') + 1);
+      const letras = cand.replace(/[^A-Za-zÁÉÍÓÚÑáéíóúñ]/g, '');
+      const mayus = letras.replace(/[^A-ZÁÉÍÓÚÑ]/g, '').length;
+      if (letras.length < 2 || mayus < letras.length * 0.85) continue;
+      if (/POLICIA|SIPS|CONSULTA|SISTEMA|GOBIERNO|MINISTERIO/.test(normalizar(cand))) continue;
+      const r = limpiarNombre(cand);
+      // restos de la etiqueta pegados adelante ("APEL O FIGUEROA")
+      const toks = r.valor.split(' ');
+      while (toks.length > 1 && (toks[0].length === 1 ||
+             (toks[0].length >= 3 && levenshtein(toks[0], 'APELLIDO'.slice(0, toks[0].length)) <= 1))) toks.shift();
+      r.valor = toks.join(' ');
+      if (r.valor.length >= 2) { out.apellido = r.valor; out._corregidos.push('apellido'); break; }
     }
   }
 
-  // Nombre
-  out.nombre = limpiarNombreOCR(valorDeEtiqueta(['Nombre','Nombres']));
-  if (!out.nombre || out.nombre.length < 2) {
-    const idx = lineas.findIndex(l => /\bnombres?\b/i.test(l));
-    if (idx >= 0) for (let j = idx+1; j < Math.min(lineas.length, idx+4); j++) {
-      const c = limpiarNombreOCR(lineas[j]);
-      if (c.length >= 2 && !contieneEtiqueta(c) && /^[A-ZÁÉÍÓÚÑ]/.test(c)) { out.nombre = c; break; }
-    }
-  }
-
-  if (out.apellido) out.apellido = out.apellido.replace(/\s+(DOCUMENTO|DNI|NOMBRE|DOMICILIO|SEXO|FECHA).*$/i,'').trim();
-  if (out.nombre)   out.nombre   = out.nombre.replace(/\s+(DOCUMENTO|DNI|APELLIDO|DOMICILIO|SEXO|FECHA).*$/i,'').trim();
-
-  // Domicilio
+  // Domicilio (puede ocupar varios renglones)
   for (let i = 0; i < lineas.length; i++) {
-    const mDom = lineas[i].match(/\bdomicilio\b/i);
-    if (mDom) {
-      const partes = [];
-      const after = lineas[i].substring(mDom.index + mDom[0].length).replace(/^[\s:\-\/]+/,'').trim();
-      if (after && after.length > 2 && !esEtiquetaSola(after)) partes.push(after);
-      for (let j = i+1; j < lineas.length; j++) {
-        const lj = lineas[j].trim();
-        if (/c[oó]digo/i.test(lj)) break;
-        if (out.dni && lj.replace(/\D/g,'') === out.dni) break;
-        if (/^\d{7,}$/.test(lj.replace(/\s/g,''))) break;
-        if (!/[a-zA-Z0-9ÁÉÍÓÚÑáéíóúñ]/.test(lj)) break;
-        if (esEtiquetaSola(lj)) break;
+    const fin = buscarEtiqueta(lineas[i], ['DOMICILIO']);
+    if (fin < 0) continue;
+    const partes = [];
+    const after = lineas[i].substring(fin).replace(/^[\s:;\-\/\.]+/, '').trim();
+    if (after && after.length > 2 && !esEtiquetaSola(after)) partes.push(after);
+    for (let j = i + 1; j < lineas.length; j++) {
+      const lj = lineas[j].trim();
+      if (buscarEtiqueta(lj, ['CODIGO']) >= 0 || cortaDomicilio(lj, lineas[j + 1])) break;
+      if (out.dni && lj.replace(/\D/g, '') === out.dni) break;
+      if (/^\d{7,}$/.test(lj.replace(/\s/g, ''))) break;
+      if (!/[a-zA-Z0-9ÁÉÍÓÚÑáéíóúñ]/.test(lj)) break;
+      if (esEtiquetaSola(lj) || contieneEtiqueta(lj)) break;
+      partes.push(lj);
+      if (partes.join(' ').length > 150) break;
+    }
+    if (partes.length) out.domicilio = limpiarDomicilio(partes.join(' '));
+    break;
+  }
+  // sin etiqueta legible: el primer renglón con forma de dirección (marcado para revisar)
+  if (!out.domicilio) {
+    for (const l of lineas) {
+      if (contieneEtiqueta(l) || (out.dni && l.replace(/\D/g, '') === out.dni)) continue;
+      if (!pareceDireccion(l)) continue;
+      const i = lineas.indexOf(l), partes = [l];
+      for (let j = i + 1; j < Math.min(lineas.length, i + 3); j++) {   // continuación en el renglón de abajo
+        const lj = lineas[j];
+        if (contieneEtiqueta(lj) || cortaDomicilio(lj, lineas[j + 1]) || /^\d{7,}$/.test(lj.replace(/\D/g, '')) ||
+            /\d{1,2}\/\d{1,2}\/\d{2,4}/.test(lj) || lj.length > 60 || !/[A-Za-zÁÉÍÓÚÑáéíóúñ]{3,}/.test(lj)) break;
         partes.push(lj);
-        if (partes.join(' ').length > 150) break;
       }
-      if (partes.length) {
-        out.domicilio = partes.join(' ').replace(/\s+/g,' ').replace(/\bN\s*[*°º°]\s*/gi,'N° ').replace(/[\s,\.\-—]+$/,'').trim();
-      }
+      out.domicilio = limpiarDomicilio(partes.join(' '));
+      out._corregidos.push('domicilio');
       break;
     }
   }
 
-  // Código
-  const mCod = texto.match(/C[OÓ]DIGO\s*[:\-]?\s*(AZUL|NEGRO|BLANCO|ROJO)/i);
-  if (mCod) out.codigo_dic = mCod[1].toUpperCase();
-
+  out.codigo_dic = buscarCodigo(texto);
   return out;
 }
+
+/* Une dos lecturas de la misma captura quedándose, campo por campo, con la más confiable */
+function combinarLecturas(a, b) {
+  if (!b) return a;
+  const out = { ...a, _corregidos: [], _dudosos: [], _conf: {} };
+  for (const k of ['apellido', 'nombre', 'dni', 'domicilio', 'codigo_dic']) {
+    const ca = (a._conf && a._conf[k]) || 0, cb = (b._conf && b._conf[k]) || 0;
+    const usarB = (!a[k] && b[k]) || (b[k] && cb > ca + 3);
+    const src = usarB ? b : a;
+    out[k] = src[k];
+    out._conf[k] = usarB ? cb : ca;
+    if ((src._corregidos || []).includes(k)) out._corregidos.push(k);
+    if ((src._dudosos || []).includes(k)) out._dudosos.push(k);
+    if (a[k] && b[k] && normalizar(a[k]).replace(/\s/g, '') !== normalizar(b[k]).replace(/\s/g, '') && !out._dudosos.includes(k)) {
+      out._dudosos.push(k);                       // las dos lecturas no coinciden: revisar
+    }
+  }
+  out._raw = a._raw;
+  return out;
+}
+/* ===PARSER-FIN=== */
+
+
 
 /* ══════════════ RENDER ══════════════ */
 const ICON = id => `<svg class="i"><use href="#${id}"/></svg>`;
@@ -653,7 +1005,9 @@ function renderContador() {
   stats.classList.remove('hidden'); acc.classList.remove('hidden'); dot.classList.remove('hidden');
 }
 
-function chipEstado(completa) {
+function chipEstado(completa, p) {
+  const n = p && p.revisar ? p.revisar.length : 0;
+  if (n) return `<span class="chip warn">${ICON('ic-eye')}Revisar ${n} campo${n !== 1 ? 's' : ''}</span>`;
   return completa
     ? `<span class="chip ok">${ICON('ic-check')}Completa</span>`
     : `<span class="chip warn">${ICON('ic-alert')}Falta completar</span>`;
@@ -669,6 +1023,7 @@ function renderLista() {
     const completa = personaCompleta(p);
     const cod = p.codigo_dic || '';
     const nombre = `${p.apellido}${p.nombre ? ', ' + p.nombre : ''}`.trim() || '(sin nombre)';
+    const d = campo => (p.revisar || []).includes(campo) ? ' dudoso' : '';
     return `
     <div class="persona ${completa ? '' : 'incompleta'}" id="per-${i}">
       <div class="p-head">
@@ -676,19 +1031,19 @@ function renderLista() {
           <div class="p-name">${esc(nombre)}</div>
           <div class="p-meta">
             <span class="p-dni">${p.dni ? 'DNI ' + esc(p.dni) : 'Sin DNI'}</span>
-            <span class="p-chip">${chipEstado(completa)}</span>
+            <span class="p-chip">${chipEstado(completa, p)}</span>
           </div>
         </div>
-        <button class="icon-btn" onclick="verTextoOCR(${i})" title="Ver texto leído" aria-label="Ver texto leído">${ICON('ic-search')}</button>
+        <button class="icon-btn" onclick="verTextoOCR(${i})" title="Ver captura" aria-label="Ver captura">${ICON('ic-eye')}</button>
         <button class="icon-btn del" onclick="borrarPersona(${i})" title="Quitar" aria-label="Quitar">${ICON('ic-x')}</button>
       </div>
-      <div class="p-row">
-        <div class="field"><label>Apellido</label><input type="text" value="${esc(p.apellido)}" oninput="editar(${i},'apellido',this.value)" autocapitalize="characters"></div>
-        <div class="field"><label>Nombre</label><input type="text" value="${esc(p.nombre)}" oninput="editar(${i},'nombre',this.value)" autocapitalize="characters"></div>
+      <div class="p-col">
+        <div class="field${d('apellido')}" data-campo="apellido"><label>Apellido</label><input type="text" value="${esc(p.apellido)}" oninput="editar(${i},'apellido',this.value)" autocapitalize="characters"></div>
+        <div class="field${d('nombre')}" data-campo="nombre"><label>Nombre</label><input type="text" value="${esc(p.nombre)}" oninput="editar(${i},'nombre',this.value)" autocapitalize="characters"></div>
       </div>
       <div class="p-row">
-        <div class="field"><label>DNI</label><input type="text" value="${esc(p.dni)}" oninput="editar(${i},'dni',this.value)" inputmode="numeric"></div>
-        <div class="field"><label>Código</label>
+        <div class="field${d('dni')}" data-campo="dni"><label>DNI</label><input type="text" value="${esc(p.dni)}" oninput="editar(${i},'dni',this.value)" inputmode="numeric"></div>
+        <div class="field${d('codigo_dic')}" data-campo="codigo_dic"><label>Código</label>
           <select onchange="editar(${i},'codigo_dic',this.value)">
             <option value="" ${!cod ? 'selected' : ''}>Sin código</option>
             <option value="AZUL"   ${cod === 'AZUL' ? 'selected' : ''}>AZUL</option>
@@ -698,7 +1053,7 @@ function renderLista() {
           </select>
         </div>
       </div>
-      <div class="field"><label>Domicilio</label>
+      <div class="field${d('domicilio')}" data-campo="domicilio"><label>Domicilio</label>
         <input type="text" value="${esc(p.domicilio)}" placeholder="Calle N°, Barrio, Localidad" oninput="editar(${i},'domicilio',this.value)">
       </div>
     </div>`;
@@ -708,9 +1063,12 @@ function renderLista() {
 function editar(idx, campo, valor) {
   if (!personas[idx]) return;
   personas[idx][campo] = valor;
+  if (personas[idx].revisar) personas[idx].revisar = personas[idx].revisar.filter(c => c !== campo);
   guardarPersonas();
   const item = document.getElementById(`per-${idx}`);
   if (item) {
+    const f = item.querySelector(`.field[data-campo="${campo}"]`);
+    if (f) f.classList.remove('dudoso');
     const p = personas[idx];
     const completa = personaCompleta(p);
     item.classList.toggle('incompleta', !completa);
@@ -718,7 +1076,7 @@ function editar(idx, campo, valor) {
       item.querySelector('.p-name').textContent = `${p.apellido}${p.nombre ? ', ' + p.nombre : ''}`.trim() || '(sin nombre)';
     }
     item.querySelector('.p-dni').textContent = p.dni ? 'DNI ' + p.dni : 'Sin DNI';
-    item.querySelector('.p-chip').innerHTML = chipEstado(completa);
+    item.querySelector('.p-chip').innerHTML = chipEstado(completa, p);
   }
   renderContador();
   renderEnvio();
@@ -757,8 +1115,12 @@ function verTextoOCR(idx) {
   const p = personas[idx];
   if (!p) return;
   idxTextoOCR = idx;
-  document.getElementById('ocr-texto-titulo').textContent = `Texto leído — ${p.apellido || '?'} ${p.nombre || ''}`.trim();
-  document.getElementById('ocr-texto-contenido').textContent = p._raw || '(el texto solo se guarda mientras la página está abierta)';
+  document.getElementById('ocr-texto-titulo').textContent = `${p.apellido || '?'} ${p.nombre || ''}`.trim();
+  const img = document.getElementById('ocr-imagen');
+  if (img.src) URL.revokeObjectURL(img.src);
+  if (archivosOriginales[idx]) { img.src = URL.createObjectURL(archivosOriginales[idx]); img.classList.remove('hidden'); }
+  else { img.removeAttribute('src'); img.classList.add('hidden'); }
+  document.getElementById('ocr-texto-contenido').textContent = p._raw || '(la captura y el texto solo se guardan mientras la app está abierta)';
   document.getElementById('ocr-texto-overlay').classList.add('show');
 }
 function cerrarTextoOCR() {
