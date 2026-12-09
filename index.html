@@ -12,7 +12,7 @@
 <link rel="manifest" href="manifest.json">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icon-192.png">
-<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.0.4/dist/tesseract.min.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/tesseract.js@5.0.4/dist/tesseract.min.js"></script>
 <style>
   :root{
     --bg:#0a1424; --surface:#111e33; --surface2:#172843; --surface3:#1e3354;
@@ -248,6 +248,7 @@
     <div class="card">
       <p class="section-title">Mensaje armado</p>
       <button class="btn btn-primary" onclick="copiarMensaje()"><svg class="i"><use href="#ic-copy"/></svg>Copiar mensaje</button>
+      <button class="btn btn-success hidden" id="btn-whatsapp" onclick="compartirWhatsApp()"><svg class="i"><use href="#ic-send"/></svg>Enviar por WhatsApp</button>
       <button class="btn btn-outline" onclick="verPreview()"><svg class="i"><use href="#ic-eye"/></svg><span id="btn-preview-txt">Ver cómo queda</span></button>
       <div id="msg-preview" class="hidden"><div class="preview" id="preview-box"></div></div>
     </div>
@@ -537,8 +538,52 @@ function confianzaCampos(datos, words) {
 }
 
 const CONF_MINIMA = 80;
+
+/* ── Lector nativo del teléfono (solo dentro de la app Android) ──
+   La app expone window.AndroidOCR.leer(id, base64) y responde con window.__ocrNativo(id, texto). */
+const ES_APP = !!(window.AndroidOCR && window.AndroidOCR.leer);
+const esperasOCR = {};
+window.__ocrNativo = function (id, texto) {
+  const f = esperasOCR[id];
+  if (f) { delete esperasOCR[id]; f(texto || ''); }
+};
+function leerNativo(base64) {
+  return new Promise(ok => {
+    const id = 'o' + Date.now() + Math.random().toString(36).slice(2, 7);
+    esperasOCR[id] = ok;
+    setTimeout(() => window.__ocrNativo(id, ''), 30000);   // por si no responde
+    window.AndroidOCR.leer(id, base64);
+  });
+}
+function archivoABase64(file) {
+  return new Promise((ok, fail) => {
+    const fr = new FileReader();
+    fr.onload = () => ok(String(fr.result).split(',')[1] || '');
+    fr.onerror = fail;
+    fr.readAsDataURL(file);
+  });
+}
+async function leerCapturaNativa(file, img) {
+  const pasada = async b64 => {
+    const r = parsearCaptura(await leerNativo(b64));
+    r._conf = {}; ['apellido', 'nombre', 'dni', 'domicilio', 'codigo_dic'].forEach(k => r._conf[k] = r[k] ? 90 : 0);
+    r._dudosos = [];
+    return r;
+  };
+  let r = await pasada(await archivoABase64(file));
+  if (['apellido', 'nombre', 'dni', 'domicilio', 'codigo_dic'].some(k => !r[k])) {
+    try {
+      const c = prepararImagen(img, 'oscuro');
+      r = combinarLecturas(r, await pasada(c.toDataURL('image/jpeg', 0.92).split(',')[1]));
+    } catch (e) {}
+  }
+  r._dudosos = Array.from(new Set([...(r._dudosos || []), ...(r._corregidos || [])]));
+  return r;
+}
+
 async function leerCaptura(file) {
   const img = await cargarImagen(file);
+  if (ES_APP) return leerCapturaNativa(file, img);
   const pasada = async (modo, psm) => {
     await tesseractWorker.setParameters({
       tessedit_pageseg_mode: psm,
@@ -576,7 +621,7 @@ async function procesarArchivos(files) {
   prog.classList.add('show');
 
   try {
-    if (!tesseractWorker) {
+    if (!tesseractWorker && !ES_APP) {
       estado.textContent = navigator.onLine ? 'Preparando lector (la primera vez tarda más)...' : 'Iniciando lector...';
       num.textContent = '';
       fill.style.width = '5%';
@@ -1144,6 +1189,7 @@ function armarMensaje() {
 }
 
 function copiarTexto(txt) {
+  if (window.AndroidApp && window.AndroidApp.copiar) { window.AndroidApp.copiar(txt); return Promise.resolve(); }
   if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(txt);
   return new Promise((ok, fail) => {
     const ta = document.createElement('textarea');
@@ -1169,6 +1215,14 @@ function verPreview() {
 }
 
 function irAMensaje() { switchTab('mensaje'); }
+
+function compartirWhatsApp() {
+  if (!personas.length) { toast('No hay personas cargadas'); return; }
+  const txt = armarMensaje();
+  if (window.AndroidApp && window.AndroidApp.compartir) { window.AndroidApp.compartir(txt); return; }
+  if (navigator.share) { navigator.share({ text: txt }).catch(() => {}); return; }
+  window.open('https://wa.me/?text=' + encodeURIComponent(txt), '_blank');
+}
 
 /* ══════════════ ENVÍO AL FORM ══════════════ */
 function mapearSIPS(cod) {
@@ -1355,6 +1409,11 @@ function actualizarRed() {
 }
 
 function actualizarAvisoOffline() {
+  if (ES_APP) {                                   // en la app el lector es del teléfono: siempre sin internet
+    document.getElementById('aviso-offline-prep').classList.add('hidden');
+    document.getElementById('aviso-offline-listo').classList.add('hidden');
+    return;
+  }
   let listo = false;
   try { listo = localStorage.getItem(OFFLINE_KEY) === '1'; } catch (e) {}
   const soporta = 'serviceWorker' in navigator;
@@ -1408,7 +1467,7 @@ async function prepararOffline() {
 }
 
 function registrarSW() {
-  if (!('serviceWorker' in navigator)) return;
+  if (ES_APP || !('serviceWorker' in navigator)) return;   // la app ya trae todo adentro
   if (location.protocol !== 'https:' && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1') return;
   navigator.serviceWorker.register('sw.js').catch(() => {});
 }
@@ -1443,6 +1502,7 @@ function registrarSW() {
     el.addEventListener('blur', guardarConfigEnvio);
   });
 
+  if (ES_APP || navigator.share) document.getElementById('btn-whatsapp').classList.remove('hidden');
   window.addEventListener('online', actualizarRed);
   window.addEventListener('offline', actualizarRed);
   actualizarRed();
