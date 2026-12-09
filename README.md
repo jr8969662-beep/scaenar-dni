@@ -11,3 +11,13 @@ App web para el celular: lee capturas del sistema con OCR, arma el parte para Wh
 - `index.html` — la app
 - `sw.js` — guarda la app para usarla sin internet
 - `manifest.json`, `icon*.png`, `icon.svg` — instalación como app
+
+## App Android (Capturas DIC)
+El proyecto de Android Studio está en la PC (`AndroidStudioProjects/CapturasDIC`).
+
+**Se actualiza sola:**
+- **Cambios en la página** (`index.html`): subilos a este repo y listo. La app los baja sola la próxima vez que se abre con internet.
+- **Cambios en la app** (código Android, ícono, permisos): subí `versionCode` en `app/build.gradle.kts`, generá el APK release,
+  subilo a *Releases* de este repo y poné el mismo `versionCode` en `app-version.json`. La app avisa y ofrece descargarlo.
+
+Guardá una copia de `capturas-dic.jks` y `keystore.properties`: sin esa clave no se pueden instalar actualizaciones encima.

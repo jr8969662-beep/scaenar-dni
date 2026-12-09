@@ -1,10 +1,20 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <rect width="512" height="512" rx="112" fill="#0b1f3a"/>
-  <path d="M256 70 L410 124 V246 C410 344 344 414 256 446 C168 414 102 344 102 246 V124 Z" fill="#1d4ed8" stroke="#93c5fd" stroke-width="14" stroke-linejoin="round"/>
-  <rect x="170" y="196" width="172" height="120" rx="16" fill="#ffffff"/>
-  <circle cx="216" cy="246" r="22" fill="#1d4ed8"/>
-  <path d="M184 298 C190 276 242 276 248 298 Z" fill="#1d4ed8"/>
-  <rect x="264" y="228" width="60" height="10" rx="5" fill="#1d4ed8"/>
-  <rect x="264" y="252" width="60" height="10" rx="5" fill="#93c5fd"/>
-  <rect x="264" y="276" width="44" height="10" rx="5" fill="#93c5fd"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108">
+  <defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#123566"/><stop offset="1" stop-color="#0B1F3A"/></linearGradient></defs>
+  <rect width="108" height="108" rx="24" fill="url(#g)"/>
+  <g transform="translate(-17.9 -13.5) scale(1.25)">
+  <!-- celular -->
+  <rect x="36" y="27" width="28" height="54" rx="5" fill="#FFFFFF"/>
+  <rect x="39" y="33" width="22" height="42" rx="1.5" fill="#DCE8FA"/>
+  <rect x="46" y="29.3" width="8" height="1.6" rx="0.8" fill="#9DB0CC"/>
+  <!-- ficha en pantalla -->
+  <rect x="39" y="33" width="22" height="6" fill="#1D4ED8"/>
+  <circle cx="50" cy="47" r="4.5" fill="#1D4ED8"/>
+  <path d="M43.5 58 C44.5 53 55.5 53 56.5 58 Z" fill="#1D4ED8"/>
+  <rect x="43" y="61" width="14" height="2" rx="1" fill="#1D4ED8"/>
+  <rect x="43" y="65" width="14" height="2" rx="1" fill="#93C5FD"/>
+  <rect x="43" y="69" width="10" height="2" rx="1" fill="#93C5FD"/>
+  <!-- lupa -->
+  <circle cx="66" cy="64" r="9" fill="#FFC933" fill-opacity="0.33" stroke="#FFC933" stroke-width="3.5"/>
+  <path d="M72.5 70.5 L79 77" stroke="#FFC933" stroke-width="5" stroke-linecap="round"/>
+  </g>
 </svg>
